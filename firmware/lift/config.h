@@ -20,14 +20,25 @@
 #define HAVE_ESTOP   0    // поставьте 1, если кнопка установлена
 
 // ---------- Адреса MCP23017 ----------
-// 0x20: кнопки этажей 1..16   (порт A = этажи 1..8, порт B = этажи 9..16)
-// 0x21: кнопки этажей 17..25  (порт A = этажи 17..24, порт B бит 0 = этаж 25)
-// 0x22: датчики Холла 1..16
-// 0x23: датчики Холла 17..25
+// 0x20 кнопки, 0x22 датчики Холла:  A0..A6 = этажи 1..7, B0..B5 = этажи 9..14, B6 = этаж 8
+// 0x21 кнопки, 0x23 датчики Холла:  A0..A6 = этажи 17..23, B0 = 25, B1 = 15, B2 = 16, B3 = 24
+// Выводы A7 и B7 не используем: по документации Microchip (DS20001952D) у MCP23017 это только выходы,
+// вход на них может сбивать шину I2C. Поэтому на пару модулей приходится 14 этажей, а не 16.
 #define MCP_BTN_LO 0x20
 #define MCP_BTN_HI 0x21
 #define MCP_HALL_LO 0x22
 #define MCP_HALL_HI 0x23
+#define FLOORS_LOW  14   // до стольких этажей хватает модулей 0x20 и 0x22
+
+// Бит этажа в паре модулей: 0..7 = порт A, 8..15 = порт B младшего модуля, 16..31 = то же у старшего.
+static const uint8_t FLOOR_BIT[MAX_FLOORS] = {
+  0, 1, 2, 3, 4, 5, 6,          // 1..7
+  14,                           // 8
+  8, 9, 10, 11, 12, 13,         // 9..14
+  25, 26,                       // 15, 16
+  16, 17, 18, 19, 20, 21, 22,   // 17..23
+  27, 24                        // 24, 25
+};
 
 // ---------- Настройки (всё меняется из веб-панели) ----------
 struct Settings {
@@ -91,10 +102,17 @@ struct CalData {
 };
 static const uint32_t CAL_MAGIC = 0x43414C00 + sizeof(CalData);
 
-static Preferences prefs;
+// Этажность и дом должны быть согласованы всегда, в том числе во флеше: иначе после перезагрузки
+// лифт поедет «домой» на этаж, которого нет.
+static void settingsClamp(Settings& s) {
+  s.floors = constrain(s.floors, 2, MAX_FLOORS);
+  s.parkFloor = constrain(s.parkFloor, 1, s.floors);
+}
 
+// Preferences везде локальные: во флеш пишут и веб, и задача контроля, общий объект они бы закрывали друг у друга.
 static void settingsLoad(Settings& s) {
   s = settingsDefaults();
+  Preferences prefs;
   prefs.begin("lift", true);
   Settings tmp;
   if (prefs.getBytesLength("cfg") == sizeof(Settings)) {
@@ -102,28 +120,37 @@ static void settingsLoad(Settings& s) {
     if (tmp.magic == SETTINGS_MAGIC) s = tmp;
   }
   prefs.end();
+  settingsClamp(s);
 }
 
 static void settingsSave(const Settings& s) {
+  Preferences prefs;
   prefs.begin("lift", false);
   prefs.putBytes("cfg", &s, sizeof(Settings));
   prefs.end();
 }
 
-static void calLoad(CalData& c, const Settings& s) {
+// Положения этажей без калибровки: через равный шаг.
+static void calNominal(CalData& c, const Settings& s) {
   memset(&c, 0, sizeof(c));
   c.magic = CAL_MAGIC; c.done = false; c.cpm = s.cpm;
   for (int i = 0; i < MAX_FLOORS; i++) { c.center[i] = i * s.pitch; c.half[i] = s.hallZone / 2; }
+}
+
+static void calLoad(CalData& c, const Settings& s) {
+  calNominal(c, s);
+  Preferences prefs;
   prefs.begin("lift", true);
   CalData tmp;
   if (prefs.getBytesLength("cal") == sizeof(CalData)) {
     prefs.getBytes("cal", &tmp, sizeof(CalData));
-    if (tmp.magic == CAL_MAGIC) c = tmp;
+    if (tmp.magic == CAL_MAGIC && tmp.done) c = tmp;
   }
   prefs.end();
 }
 
 static void calSave(const CalData& c) {
+  Preferences prefs;
   prefs.begin("lift", false);
   prefs.putBytes("cal", &c, sizeof(CalData));
   prefs.end();
@@ -239,6 +266,7 @@ static bool nightScheduled() {
 }
 
 static void factoryReset() {
+  Preferences prefs;
   prefs.begin("lift", false);
   prefs.clear();
   prefs.end();

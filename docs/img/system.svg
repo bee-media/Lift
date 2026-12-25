@@ -47,10 +47,10 @@
   <!-- MCP -->
   <rect class="b" x="680" y="150" width="280" height="200"/>
   <text x="820" y="172" text-anchor="middle" class="t" font-weight="700">4 × MCP23017 (I²C)</text>
-  <rect class="g" x="696" y="184" width="248" height="34"/><text x="706" y="206" class="t">0x20  кнопки этажей 1–16</text>
-  <rect class="g" x="696" y="224" width="248" height="34"/><text x="706" y="246" class="t">0x21  кнопки этажей 17–25</text>
-  <rect class="p" x="696" y="264" width="248" height="34"/><text x="706" y="286" class="t">0x22  датчики Холла 1–16</text>
-  <rect class="p" x="696" y="304" width="248" height="34"/><text x="706" y="326" class="t">0x23  датчики Холла 17–25</text>
+  <rect class="g" x="696" y="184" width="248" height="34"/><text x="706" y="206" class="t">0x20  кнопки этажей 1–14</text>
+  <rect class="g" x="696" y="224" width="248" height="34"/><text x="706" y="246" class="t">0x21  кнопки этажей 15–25</text>
+  <rect class="p" x="696" y="264" width="248" height="34"/><text x="706" y="286" class="t">0x22  датчики Холла 1–14</text>
+  <rect class="p" x="696" y="304" width="248" height="34"/><text x="706" y="326" class="t">0x23  датчики Холла 15–25</text>
   <path class="k" d="M820 350 V380"/>
   <text x="826" y="372" class="s">шлейфы IDC-10 вдоль шахты</text>
   <rect class="g" x="680" y="380" width="280" height="60"/>

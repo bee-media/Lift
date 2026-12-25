@@ -131,3 +131,49 @@ test('попутные вызовы: 5, 4, 3, 2 с 1-го этажа = ввер�
   }
   assert.deepStrictEqual(visited, [3, 2, 1]);
 });
+
+test('в обе стороны: на остановке по пути вверх сначала забирает вызовы выше, даже если снизу нажали раньше', () => {
+  const cs = [{ f: 1, t: 1, prio: false }, { f: 7, t: 2, prio: false }];
+  const r = plan({ ...base, mode: 'both', pos: 4, dir: 1, moving: false, calls: cs });
+  assert.deepStrictEqual(r, { target: 7, dir: 1 });
+});
+
+test('в обе стороны: впереди никого, разворот', () => {
+  const r = plan({ ...base, mode: 'both', pos: 4, dir: 1, moving: false, calls: calls(1, 3) });
+  assert.deepStrictEqual(r, { target: 3, dir: -1 });
+});
+
+// Симулятор без браузера: уже нашёл первый этаж, время двигает run().
+function simLift() {
+  globalThis.self = globalThis;
+  globalThis.Dispatcher = { plan, inWindow };
+  require('../web/src/sim.js');
+  const s = new globalThis.SimLift();
+  clearInterval(s._loop);
+  const run = (sec) => { for (let i = 0; i < sec / 0.03; i++) s.update(0.03); };
+  run(20);
+  return { s, run };
+}
+
+test('симулятор: число этажей уменьшили на ходу, кабина приезжает на новый верхний этаж', () => {
+  const { s, run } = simLift();
+  s.call(4);
+  run(2.5);
+  assert.strictEqual(s.state, 'moving');
+  s.setConfig({ floors: 3 });
+  run(15);
+  assert.strictEqual(s.state, 'idle');
+  assert.strictEqual(s.cur, 2);
+  assert.strictEqual(s.pos, 200);
+});
+
+test('симулятор: калибровка с верхнего этажа сначала едет на первый и находит все этажи', () => {
+  const { s, run } = simLift();
+  s.call(2);
+  run(10);
+  assert.strictEqual(s.cur, 2);
+  s.command('calibrate');
+  run(60);
+  assert.strictEqual(s.cal.done, true);
+  assert.deepStrictEqual([0, 1, 2, 3, 4].filter((f) => s.cal.centers[f] === undefined), []);
+});

@@ -83,7 +83,8 @@ static DPlanOut dispatchPlan(const DPlanIn& s) {
 
   if (s.mode == 1) return go(oldest(cand, m).f, 0, false);
 
-  int dir = s.moving ? s.dir : 0;
+  // «В обе стороны»: направление помним и на остановке, иначе лифт развернётся, не забрав тех, кто впереди.
+  int dir = (s.moving || s.mode == 2) ? s.dir : 0;
   if (!dir) {
     dir = dSign((float)oldest(cand, m).f, pos);
     if (!dir) dir = -1;

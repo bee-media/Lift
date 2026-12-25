@@ -81,7 +81,7 @@ It was designed for two children (4 and 9 years old) who play with it on their o
 * **Learning toys:** *"Show me"* (the elevator calls itself), slow motion, and **simulated sensor fault** (pick a floor whose sensor "breaks" and watch what the elevator reports).
 * **Installation helpers:** one‑click motor test, per‑floor *button and LED test* (press a real button → its LED turns white and the tile lights up; tap a tile → that floor's LED blinks), a chase test over all LEDs, a live table of Hall sensors.
 * **Browser simulator:** open `web/dist/index.html` from disk and you get the same panel driving a virtual elevator. No hardware needed.
-* **Over‑the‑air updates:** upload a `.bin` in the panel (or use Arduino OTA).
+* **Over‑the‑air updates:** upload a `.bin` in the panel (or use Arduino OTA). If the `LIFT-Setup` access point has a password, flashing requires it too.
 * **Network:** the elevator always runs its own access point `LIFT-Setup` (password set from the panel and stored on the controller, captive portal included), and can join your home Wi‑Fi (`lift.local` via mDNS, IP shown in the panel).
 * Settings are stored in the ESP32 flash and survive updates and power loss.
 
@@ -123,7 +123,7 @@ Details and search keywords: [`docs/shopping-list.md`](docs/shopping-list.md) (R
 | ESP32‑S3 DevKitC‑1 (or any ESP32‑S3 board with GPIO4–9, 11, 15 free) | 1 | |
 | N20 gear motor, 6 V, 100–200 rpm, 3 mm D‑shaft; with magnetic encoder preferred | 1 (+1 spare) | works without encoder in a reduced‑accuracy mode |
 | DRV8833 motor driver module | 1 | |
-| MCP23017 I²C expander modules (GY‑MCP23017) | 2 for N ≤ 16, otherwise 4 | addresses 0x20–0x23 |
+| MCP23017 I²C expander modules (GY‑MCP23017) | 2 for N ≤ 14, otherwise 4 | addresses 0x20–0x23 |
 | 74AHCT125 (or 74HCT245) level shifter | 1 | 3.3 V → 5 V for the LED data line |
 | A3144 Hall sensor (TO‑92) | N | digital, open collector. **Not** latching types |
 | Neodymium magnet 8 × 3 mm | 1 (+spares) | on the cabin, south pole to the sensor |
@@ -219,12 +219,12 @@ Full description with tables, ribbon cable pinouts and a printable schematic: [`
 ### I²C expanders
 | Module | Address | Jumpers | Function |
 |---|---|---|---|
-| 1 | 0x20 | – | buttons, floors 1–16 |
-| 2 | 0x21 | A0 | buttons, floors 17–25 |
-| 3 | 0x22 | A1 | Hall sensors, floors 1–16 |
-| 4 | 0x23 | A0 + A1 | Hall sensors, floors 17–25 |
+| 1 | 0x20 | – | buttons, floors 1–14 |
+| 2 | 0x21 | A0 | buttons, floors 15–25 |
+| 3 | 0x22 | A1 | Hall sensors, floors 1–14 |
+| 4 | 0x23 | A0 + A1 | Hall sensors, floors 15–25 |
 
-Up to 16 floors need only modules 1 and 3.
+Up to 14 floors need only modules 1 and 3. Leave pins A7 and B7 unconnected (output-only on the MCP23017), which is why floors 8, 15, 16 and 24 are out of order: [exact pinout and how to convert the old wiring](docs/wiring.md).
 
 ### Power
 One 5 V / 3 A supply feeds the ESP32 (5V pin), the DRV8833 (VM), the Hall sensor rail and the LEDs. **Join all grounds in one point.** The N20 motor is rated for 6 V and runs a little slower on 5 V, which is fine. Keep the LED brightness reasonable (40 % by default): at full brightness 25 LEDs draw up to about 1.5 A.
@@ -317,7 +317,7 @@ node tools/make-schematic.js             # docs/schematic.html (print to PDF fro
 Verified on the author's prototype (5 floors, N20 motor **without** encoder, ESP32‑S3, two MCP23017):
 * the firmware builds, boots and runs; Wi‑Fi access point, home Wi‑Fi, password, OTA and the web panel work on phones;
 * motor drive, homing against the Hall sensors, calibration without an encoder, floor‑to‑floor travel, buttons and the fault watchdog;
-* dispatcher: 20 unit tests plus the browser simulator.
+* dispatcher: 24 unit tests plus the browser simulator.
 
 Not yet field‑tested: the encoder (closed‑loop) mode, the speed controller tuning, more than 5 floors, the 3rd and 4th expander, the optional emergency stop.
 

@@ -15,14 +15,14 @@ enum CmdType : uint8_t { CMD_CALL, CMD_HOME, CMD_STOP, CMD_CLEAR, CMD_CALIBRATE,
 struct CmdMsg { CmdType c; int arg; };
 
 // ---------- Журнал ----------
-struct LogEntry { uint32_t t; char text[200]; };
+struct LogEntry { uint32_t t; char text[400]; };   // кириллица занимает по 2 байта
 static LogEntry g_log[40];
 static uint8_t g_logHead = 0, g_logCount = 0;
 static SemaphoreHandle_t g_logMux = nullptr;
 
 static void liftLog(const char* fmt, ...) {
   if (!g_logMux) g_logMux = xSemaphoreCreateMutex();
-  char buf[200];
+  char buf[sizeof(LogEntry::text)];
   va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
   Serial.println(buf);
   xSemaphoreTake(g_logMux, portMAX_DELAY);
@@ -49,7 +49,7 @@ class Lift {
   volatile float pwm = 0;
   volatile float calProgress = 0;
   volatile bool calDone = false;
-  char fault[200] = "";
+  char fault[360] = "";
 
   // ---- Настройки: веб меняет webCfg под мьютексом, контроллер забирает ----
   Settings webCfg;
@@ -73,7 +73,7 @@ class Lift {
     lastEnc = encS();
     liftLog("Старт, версия %s", FW_VERSION);
     if (!g_useEnc) liftLog("РЕЖИМ БЕЗ ЭНКОДЕРА: положение по времени, остановка по датчикам Холла");
-    if (!HW::allExpandersPresent()) liftLog("Внимание: расширители MCP23017 отвечают не все");
+    if (!expandersReady()) liftLog("Внимание: расширители MCP23017 отвечают не все");
     HW::readInputs();
     hall = HW::hallsPresent(cfg.invHall) & floorMask();
     hallCand = hall;
@@ -86,7 +86,8 @@ class Lift {
   }
 
   // Вызывается из веба.
-  void setConfig(const Settings& s) {
+  void setConfig(Settings s) {
+    settingsClamp(s);
     xSemaphoreTake(cfgMux, portMAX_DELAY);
     webCfg = s;
     cfgDirty = true;
@@ -184,7 +185,7 @@ class Lift {
   bool wasCalled[MAX_FLOORS] = {false};
 
   // ---- Движение ----
-  float vcmd = 0, iterm = 0, stuckT = 0, wrongT = 0, timer = 0, idleFor = 0, demoIn = 4;
+  float vcmd = 0, iterm = 0, stuckT = 0, slowT = 0, slowPos = 0, wrongT = 0, timer = 0, idleFor = 0, demoIn = 4;
   float testT = 0;
   int8_t testDir = 0;
   float ioTestT = 0, blinkT = 0, chaseT = 0;   // проверка кнопок и светодиодов
@@ -193,6 +194,7 @@ class Lift {
   float noEdgeT = 0;                           // сколько секунд ни один датчик не менял состояние
   static constexpr float TEST_DUTY = 45.0f;   // мощность ручной проверки мотора, %
   float startMM = 0;
+  bool needHome = false;                       // настройки сбили положение, нужен поиск 1-го этажа
   bool seenRise[MAX_FLOORS] = {false};
   int32_t seqNo = 1;
   float travelStart = 0;
@@ -216,7 +218,11 @@ class Lift {
         case CMD_HOME: clearFault(); clearCalls(); startHoming(); break;
         case CMD_STOP: setFault("Нажат аварийный стоп"); break;
         case CMD_CLEAR: if (state == ST_FAULT) { clearFault(); startHoming(); } break;
-        case CMD_CALIBRATE: if (state == ST_IDLE) startCalib(); break;
+        case CMD_CALIBRATE:
+          if (state != ST_IDLE && state != ST_DWELL) break;
+          calWanted = true;   // начнёт stepIdle: калибровка идёт снизу вверх, сначала нужен 1-й этаж
+          if (curFloor != 0) liftLog("Калибровка: сначала еду на 1 этаж");
+          break;
         case CMD_MOTORTEST:
           // Ручная проверка мотора: без датчиков и расчётов, только когда лифт стоит или в ошибке.
           if (state == ST_IDLE || state == ST_FAULT || state == ST_DWELL) {
@@ -236,6 +242,7 @@ class Lift {
           else liftLog("Проверка кнопок и светодиодов: вызовы отключены");
           break;
         case CMD_PARK: {
+          if (m.arg < 0 || m.arg >= cfg.floors) break;
           Settings s = getConfig();
           s.parkFloor = m.arg + 1; s.parkEnabled = true;
           setConfig(s);
@@ -244,6 +251,7 @@ class Lift {
         }
         case CMD_RESET: {
           factoryReset();
+          needHome = true;   // энкодер, шаг и масштаб могли смениться: положение больше не известно
           Settings d = settingsDefaults();
           setConfig(d);
           calLoad(cal, d);
@@ -257,22 +265,44 @@ class Lift {
 
   void syncConfig() {
     if (!cfgDirty) return;
+    float pitchOld = cfg.pitch, zoneOld = cfg.hallZone, cpmOld = cfg.cpm;
+    bool invEncOld = cfg.invEnc;
     xSemaphoreTake(cfgMux, portMAX_DELAY);
     cfg = webCfg;
     cfgDirty = false;
     xSemaphoreGive(cfgMux);
-    if (cfg.floors < 2) cfg.floors = 2;
-    if (cfg.floors > MAX_FLOORS) cfg.floors = MAX_FLOORS;
-    if (cfg.parkFloor < 1) cfg.parkFloor = 1;
-    if (cfg.parkFloor > cfg.floors) cfg.parkFloor = cfg.floors;
     for (int i = cfg.floors; i < MAX_FLOORS; i++) callT[i] = 0;
-    if (target >= cfg.floors) target = -1;
+
+    if (cfg.pitch != pitchOld) {   // калибровка сделана для другого шага
+      if (cal.done) liftLog("Шаг этажей изменён: нужна новая калибровка");
+      calNominal(cal, cfg);
+      calSave(cal);
+      calDone = false;
+      needHome = true;
+    } else if (cfg.hallZone != zoneOld) {
+      if (!cal.done) calNominal(cal, cfg);
+      else { cal.half[0] = cfg.hallZone / 2; calSave(cal); }   // зона 1-го этажа калибровкой не измеряется
+    }
+    // Сменился масштаб или знак счётчика: старое положение неверно, заново ищем первый этаж.
+    if (cfg.cpm != cpmOld || cfg.invEnc != invEncOld) needHome = true;
+    if (needHome) {
+      needHome = false;
+      if (state != ST_FAULT) { startHoming(); return; }   // в ошибке сами не едем: поиск начнёт «Попробовать снова»
+    }
+
+    // Этажей стало меньше, а кабина ехала выше: едем на новый верхний этаж, скорость меняем плавно.
+    if (target >= cfg.floors) {
+      if (state == ST_MOVING) { float v = vcmd; startMove(cfg.floors - 1); vcmd = v; }
+      else target = -1;
+    }
   }
 
   void setFault(const char* msg) {
     strncpy(fault, msg, sizeof(fault) - 1);
     fault[sizeof(fault) - 1] = 0;
     state = ST_FAULT;
+    calWanted = false;
+    testT = 0;   // «Стоп» прерывает и ручную проверку мотора
     stopMotor();
     vcmd = 0;
     liftLog("ОШИБКА: %s", fault);
@@ -291,9 +321,9 @@ class Lift {
   // ---- Входы ----
   void readInputs() {
     bool ok = HW::readInputs();
-    if (!ok && g_i2cFails > 40 && state != ST_FAULT) { setFault("Нет связи с расширителями (I2C)"); return; }
+    if (!ok && HW::busLost() && state != ST_FAULT) { setFault("Нет связи с расширителями (I2C)"); return; }
 #if HAVE_ESTOP
-    if (HW::estop() && state != ST_FAULT) { setFault("Нажат аварийный стоп"); return; }
+    if (HW::estop() && (state != ST_FAULT || testT > 0)) { setFault("Нажат аварийный стоп"); return; }
 #endif
     uint32_t h = HW::hallsPresent(cfg.invHall) & floorMask();
     if (cfg.faultHall >= 0 && cfg.faultHall < cfg.floors) h &= ~(1UL << cfg.faultHall);
@@ -365,6 +395,7 @@ class Lift {
         if (rise) { calRiseEnc[f] = edgeEnc; calRiseT[f] = millis(); calRiseSeen[f] = true; }
         else { calFallEnc[f] = edgeEnc; calFallT[f] = millis(); calFallSeen[f] = true; }
       } else if (state == ST_HOMING) {
+        homeEdge = true;
         if (rise && f == 0) { homeRiseEnc = edgeEnc; homeRiseSeen = true; }
       } else if (state == ST_MOVING) {
         if (rise) seenRise[f] = true;
@@ -382,9 +413,12 @@ class Lift {
     }
   }
   bool homeRiseSeen = false;
+  bool homeEdge = false;      // при поиске 1-го этажа сработал хоть один датчик
+  bool homeUpTried = false;   // уже пробовали подняться с упоров
+  bool calWanted = false;     // ждёт калибровка: доехать до 1-го этажа и начать
 
   // ---- Мотор ----
-  void stopMotor() { iterm = 0; stuckT = 0; wrongT = 0; pwm = 0; cmdV = 0; lastU = 0; kickT = 0; HW::motorBrake(); }
+  void stopMotor() { iterm = 0; stuckT = 0; slowT = 0; slowPos = pos; wrongT = 0; pwm = 0; cmdV = 0; lastU = 0; kickT = 0; HW::motorBrake(); }
 
   void driveVel(float vTarget, float dt) {
     cmdV = vTarget;
@@ -409,19 +443,30 @@ class Lift {
       return;
     }
     float err = vTarget - velF;
+    float itermOld = iterm;
     iterm += cfg.ki * err * dt;
     if (iterm > 60) iterm = 60;
     if (iterm < -60) iterm = -60;
     float u = cfg.kp * err + iterm + 0.35f * vTarget;
     if (fabsf(vTarget) > 1.0f) {
       const float MIN_DUTY = 10.0f;
-      if (vTarget > 0 && u < MIN_DUTY) u = MIN_DUTY;
-      if (vTarget < 0 && u > -MIN_DUTY) u = -MIN_DUTY;
+      // На минимальной мощности кабина может ехать быстрее заданного. Интеграл при этом не копим:
+      // иначе у этажа он надолго потянет кабину назад.
+      if (vTarget > 0 && u < MIN_DUTY) { u = MIN_DUTY; if (iterm < itermOld) iterm = itermOld; }
+      if (vTarget < 0 && u > -MIN_DUTY) { u = -MIN_DUTY; if (iterm > itermOld) iterm = itermOld; }
     }
     pwm = u;
     HW::motorDrive(cfg.invMotor ? -u : u);
     if (fabsf(vTarget) > 10.0f && fabsf(velF) < 2.0f) stuckT += dt; else stuckT = 0;
-    if (stuckT > 1.5f) { setFault("Кабина не едет, возможно застряла"); return; }
+    // У самого этажа заданная скорость мала, по ней застревание не отличить. Признак другой: регулятор уже
+    // 3 с держит мощность выше половины, а кабина не сдвинулась.
+    if (fabsf(vTarget) > 10.0f || fabsf(pos - slowPos) > 0.5f) { slowT = 0; slowPos = pos; }
+    else if (fabsf(u) > 50.0f) slowT += dt;
+    if (stuckT > 1.5f || slowT > 3.0f) {
+      if (state == ST_HOMING && homeTryUp()) return;
+      setFault("Кабина не едет, возможно застряла");
+      return;
+    }
     // Кабина едет против команды: мотор или энкодер подключены наоборот, регулятор бы разогнал её до упора.
     if (fabsf(vTarget) > 10.0f && fabsf(velF) > 10.0f && vTarget * velF < 0) wrongT += dt; else wrongT = 0;
     if (wrongT > 0.4f) setFault("Едет не туда: проверьте «Развернуть мотор» и «Развернуть энкодер»");
@@ -430,8 +475,8 @@ class Lift {
   // ---- Базирование ----
   // Расширители, без которых лифт с таким числом этажей работать не может.
   bool expandersReady() const {
-    bool ok = mcpOk[0] && mcpOk[2];                     // кнопки и датчики этажей 1..16
-    if (cfg.floors > 16) ok = ok && mcpOk[1] && mcpOk[3];  // этажи 17..25
+    bool ok = mcpOk[0] && mcpOk[2];                     // кнопки и датчики этажей 1..14
+    if (cfg.floors > FLOORS_LOW) ok = ok && mcpOk[1] && mcpOk[3];  // этажи 15..25
     return ok;
   }
 
@@ -442,7 +487,7 @@ class Lift {
       String m = "Нет MCP23017 с адресом:";
       char t[10];
       for (int i = 0; i < 4; i++) {
-        bool need = (i == 0 || i == 2) || cfg.floors > 16;
+        bool need = (i == 0 || i == 2) || cfg.floors > FLOORS_LOW;
         if (need && !mcpOk[i]) { snprintf(t, sizeof(t), " 0x%02X", MCP_ADDR[i]); m += t; }
       }
       m += ". На шине найдено:";
@@ -451,9 +496,13 @@ class Lift {
       setFault(m.c_str());
       return;
     }
+    // Счётчик мог смениться (энкодер включили, развернули): отсчёт ведём от текущего положения, без скачка.
+    lastEnc = encS();
+    encOff = (float)lastEnc - pos * cfg.cpm;
+    velF = 0;
     state = ST_HOMING;
     noEdgeT = 0;
-    homeRiseSeen = false;
+    homeRiseSeen = false; homeEdge = false; homeUpTried = false; calWanted = false;
     homePhase = (hall & 1) ? 0 : 1;
     travelStart = pos;
     vcmd = 0; target = -1; dir = 0;
@@ -467,26 +516,46 @@ class Lift {
     return (g_useEnc ? 1.6f : 3.0f) * cfg.pitch / v + 2.0f;
   }
 
+  // Едем вниз, а датчики молчат: возможно, кабина уже стоит на упорах, чуть ниже зоны датчика 1-го этажа.
+  // Один раз пробуем подняться на HOME_UP мм. Если датчик найдётся, дальше обычный поиск.
+  static constexpr float HOME_UP = 30.0f;
+  bool homeTryUp() {
+    if (homePhase != 1 || homeUpTried || homeEdge) return false;
+    homeUpTried = true;
+    homePhase = 3;
+    travelStart = pos;
+    noEdgeT = 0;
+    stopMotor();
+    liftLog("Внизу датчик не сработал, пробую чуть выше");
+    return true;
+  }
+
   void stepHoming(float dt) {
     float creep = cfg.creep * speedScale();
     if (creep < 8) creep = 8;
-    if (fabsf(pos - travelStart) > (cfg.floors * cfg.pitch * 1.3f + 60)) { setFault("Не нашёл первый этаж"); return; }
+    if (homePhase == 3) {
+      driveVel(creep, dt);
+      if (state != ST_HOMING) return;
+      if (hall & 1) { homePhase = 0; travelStart = pos; }
+      else if (homeEdge) { homePhase = 1; travelStart = pos; }   // это другой этаж: снова вниз
+      else if (pos - travelStart > HOME_UP) noFloorFault();
+      return;
+    }
+    if (fabsf(pos - travelStart) > (cfg.floors * cfg.pitch * 1.3f + 60)) { if (homeTryUp()) return; setFault("Не нашёл первый этаж"); return; }
     // Сторож: на всём пути между этажами датчик меняет состояние каждые ~pitch/скорость секунд. Если тишина
     // дольше, кабина упёрлась в упор (датчик 1-го этажа не видит магнит) или датчики не работают. Мотор в упор не давим.
     noEdgeT += dt;
-    if (noEdgeT > edgeLimit(creep)) {
-      stopMotor();
-      setFault("Ни один датчик этажа не сработал, кабина не едет или не видит магнит. Проверьте нитку, магнит кабины, датчик и провод 1 этажа");
-      return;
-    }
+    if (noEdgeT > edgeLimit(creep)) { if (!homeTryUp()) noFloorFault(); return; }
     if (homePhase == 0) {            // стоим в зоне 1-го этажа: сначала выезжаем вверх из неё
       driveVel(creep, dt);
+      if (state != ST_HOMING) return;
       if (!(hall & 1)) { homePhase = 1; travelStart = pos; }
     } else if (homePhase == 1) {     // едем вниз до входа в зону
       driveVel(-creep, dt);
       if (homeRiseSeen) homePhase = 2;
     } else {                         // от края зоны до центра = половина зоны, это положение покоя на упорах
       driveVel(-creep, dt);
+      if (state != ST_HOMING) return;
       float stopEnc = (float)homeRiseEnc - cal.half[0] * cfg.cpm;
       if ((float)encS() <= stopEnc) {
         stopMotor();
@@ -499,8 +568,13 @@ class Lift {
     }
   }
 
+  void noFloorFault() {
+    setFault("Ни один датчик этажа не сработал, кабина не едет или не видит магнит. Проверьте нитку, магнит кабины, датчик и провод 1 этажа");
+  }
+
   // ---- Калибровка ----
   void startCalib() {
+    calWanted = false;
     for (int i = 0; i < MAX_FLOORS; i++) { calRiseSeen[i] = false; calFallSeen[i] = false; }
     travelStart = pos;
     calProgress = 0; calDone = false;
@@ -535,6 +609,8 @@ class Lift {
     }
     cal.done = true;
     calSave(cal);
+    // Во время калибровки положение считалось со старым коэффициентом: берём его от верхнего датчика.
+    encOff = (float)calFallEnc[last] - (cal.center[last] + cal.half[last]) * cfg.cpm;
     float g = g_openGain * vCmd / vReal;
     if (g < 0.05f) g = 0.05f;
     if (g > 5.0f) g = 5.0f;
@@ -550,6 +626,7 @@ class Lift {
     if (v < 20) v = 20;
     if (!g_useEnc) { v = 0.5f * cfg.vmax * speedScale(); if (v < 30) v = 30; }  // без энкодера калибруем на рабочей скорости
     driveVel(v, dt);
+    if (state != ST_CALIB) return;
     float top = (cfg.floors - 1) * cfg.pitch;
     calProgress = constrain(pos / top, 0.0f, 1.0f);
     if (pos - travelStart > (cfg.floors * cfg.pitch * 1.3f + 60)) { setFault("Калибровка: не нашёл верхний датчик"); return; }
@@ -564,13 +641,14 @@ class Lift {
     stopMotor();
     for (int f = 1; f < cfg.floors; f++) {
       if (!calRiseSeen[f] || !calFallSeen[f] || calFallEnc[f] <= calRiseEnc[f]) {
-        char b[64]; snprintf(b, sizeof(b), "Калибровка: нет сигнала датчика %d этажа", f + 1);
+        char b[128]; snprintf(b, sizeof(b), "Калибровка: нет сигнала датчика %d этажа", f + 1);
         setFault(b);
         return;
       }
     }
     if (!g_useEnc) {
-      float vi = g_minDuty / g_openGain;   // если мощность упёрлась в минимум, заданная скорость выше
+      // Если мощность упёрлась в минимум на ходу (см. driveVel), заданная скорость выше.
+      float vi = min((float)g_runDuty, (float)g_minDuty) / g_openGain;
       finishCalibOpenLoop(v > vi ? v : vi);
       return;
     }
@@ -586,15 +664,14 @@ class Lift {
     }
     cal.done = true;
     calSave(cal);
-    // Обновляем число импульсов на мм, положение пересчитываем так, чтобы кабина осталась на месте.
-    float posNow = pos;
+    // Обновляем число импульсов на мм. Начало отсчёта (центр 1-го этажа) прежнее, центры этажей посчитаны от него.
     Settings s = getConfig();
     s.cpm = newCpm;
     setConfig(s);
     cfg.cpm = newCpm;
     cfgDirty = false;
-    encOff = (float)encS() - posNow * newCpm;
     lastEnc = encS();
+    pos = ((float)lastEnc - encOff) / newCpm;
     calDone = true;
     liftLog("Калибровка закончена. Импульсов на мм: %.2f", newCpm);
     startMove(0);
@@ -618,6 +695,10 @@ class Lift {
   }
 
   void stepIdle(float dt) {
+    if (calWanted) {
+      if (curFloor == 0) startCalib(); else startMove(0);
+      return;
+    }
     idleFor += dt;
     DCall calls[MAX_FLOORS];
     int n = buildCalls(calls);
@@ -750,11 +831,12 @@ class Lift {
     if (!changed || millis() - lastShow < 50) return;
     lastShow = millis();
     ledShown = bright;
+    HW::setBrightness(bright);
     for (int f = 0; f < MAX_FLOORS; f++) {
       ledLast[f] = colors[f];
       HW::setPixel(f, colors[f] >> 16, (colors[f] >> 8) & 0xFF, colors[f] & 0xFF);
     }
-    HW::showPixels(bright);
+    HW::showPixels();
   }
 };
 

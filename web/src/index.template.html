@@ -67,7 +67,7 @@
     <h2>Мастер калибровки</h2>
     <ol>
       <li>Поставьте кабину между этажами или внизу и нажмите «Найти 1-й этаж».</li>
-      <li>Нажмите «Калибровать»: лифт сам поднимется до верха и запомнит, где стоит каждый датчик.</li>
+      <li>Нажмите «Калибровать»: лифт сам доедет до 1-го этажа, поднимется до верха и запомнит, где стоит каждый датчик.</li>
       <li>Если какой-то датчик не загорелся, проверьте магнит и провод этого этажа.</li>
     </ol>
     <div class="row">
@@ -94,7 +94,7 @@
   <div class="card" id="otacard">
     <h2>Обновление прошивки по воздуху</h2>
     <p class="why" id="otahint">Выберите файл .bin, собранный в Arduino IDE (Скетч → Экспорт скомпилированного бинарного файла).</p>
-    <form id="otaform"><div class="row"><input type="file" id="otafile" accept=".bin"><button class="btn primary" type="submit">Обновить</button></div></form>
+    <form id="otaform"><div id="otapassrow" class="field hidden"><label for="otapass">Пароль точки LIFT-Setup<small>Без него прошивку не заменить</small></label><input type="password" id="otapass" autocomplete="off"></div><div class="row"><input type="file" id="otafile" accept=".bin"><button class="btn primary" type="submit">Обновить</button></div></form>
     <div class="progress"><div id="ota-prog"></div></div>
   </div>
   <div class="card">

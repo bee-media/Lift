@@ -263,7 +263,7 @@
       { k: 'faultHall', l: 'Сломать датчик на этаже (0 = не ломать)', h: 'Для урока: что делает лифт, если датчик не отвечает', t: 'num', min: 0, max: 25, step: 1, map: (v) => v + 1, unmap: (v) => v - 1 },
     ]],
     ['Железо (для взрослых)', [
-      { k: 'pitch', l: 'Расстояние между этажами', t: 'num', min: 50, max: 150, step: 0.5, u: 'мм' },
+      { k: 'pitch', l: 'Расстояние между этажами', h: 'После изменения нужна новая калибровка', t: 'num', min: 50, max: 150, step: 0.5, u: 'мм' },
       { k: 'hallZone', l: 'Ширина зоны датчика', t: 'num', min: 4, max: 40, step: 1, u: 'мм' },
       { k: 'cpm', l: 'Импульсов энкодера на 1 мм', h: 'Измеряется калибровкой', t: 'num', min: 0.5, max: 50, step: 0.01 },
       { k: 'useEnc', l: 'Энкодер подключён', h: 'Выключите, пока мотор без энкодера: положение считается по времени, остановка по датчикам этажей', t: 'chk', simHide: true },
@@ -291,7 +291,7 @@
       const p = pending; pending = {};
       await api.setConfig(p);
       toast('Сохранено');
-      if ('floors' in p || 'prioMask' in p) { await refreshCfg(); buildSettings(); }
+      if ('floors' in p || 'parkFloor' in p || 'prioMask' in p) { await refreshCfg(); buildSettings(); }
       else await refreshCfg();
     }, 400);
   }
@@ -423,14 +423,21 @@
   async function renderLog() {
     if ($('#tab-service').classList.contains('hidden')) return;
     const rows = await api.log();
-    $('#logbox').innerHTML = rows.map((r) => `<div>[${r.t} с] ${r.text}</div>`).join('');
+    $('#logbox').replaceChildren(...rows.map((r) => {
+      const d = document.createElement('div');
+      d.textContent = `[${r.t} с] ${r.text}`;
+      return d;
+    }));
   }
+  // Прошивка закрыта тем же паролем, что и точка LIFT-Setup (если он задан).
+  function renderOtaPass() { $('#otapassrow').classList.toggle('hidden', !cfg.apSecured); }
   function setupOta() {
     if (api.sim) {
       $('#otahint').textContent = 'Обновление работает, когда панель открыта с самого лифта. Сейчас показан симулятор.';
       $('#otaform').querySelectorAll('input,button').forEach((e) => (e.disabled = true));
       return;
     }
+    renderOtaPass();
     $('#otaform').onsubmit = (e) => {
       e.preventDefault();
       const file = $('#otafile').files[0];
@@ -438,7 +445,12 @@
       const x = new XMLHttpRequest();
       x.open('POST', '/update');
       x.upload.onprogress = (ev) => { if (ev.lengthComputable) $('#ota-prog').style.width = (ev.loaded / ev.total * 100) + '%'; };
-      x.onload = () => toast(x.status === 200 ? 'Готово, лифт перезагружается' : 'Ошибка обновления');
+      x.onload = () => toast(x.status === 200 ? 'Готово, лифт перезагружается' : x.status === 403 ? 'Неверный пароль точки LIFT-Setup' : 'Ошибка обновления, подробности в журнале');
+      x.onerror = () => toast('Связь прервалась, обновление не загружено');
+      if (cfg.apSecured) {
+        const raw = new TextEncoder().encode('lift:' + $('#otapass').value);
+        x.setRequestHeader('Authorization', 'Basic ' + btoa(String.fromCharCode(...raw)));
+      }
       const fd = new FormData(); fd.append('firmware', file, file.name);
       x.send(fd);
     };
@@ -457,7 +469,7 @@
         document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
         ['play', 'settings', 'calib', 'service'].forEach((n) => $('#tab-' + n).classList.toggle('hidden', n !== b.dataset.tab));
         if (b.dataset.tab === 'settings') refreshCfg().then(buildSettings);
-        if (b.dataset.tab === 'service') renderLog();
+        if (b.dataset.tab === 'service') { renderLog(); refreshCfg().then(renderOtaPass).catch(() => {}); }
       };
     });
     $('#btn-clear').onclick = () => api.cmd('clear');
@@ -499,7 +511,13 @@
   (async function init() {
     setupTabs();
     await connect();
-    await refreshCfg();
+    // Настройки могли не прийти (плохая связь): пробуем, пока не получится, иначе панель останется пустой.
+    for (;;) {
+      try { await refreshCfg(); break; } catch (e) {
+        const conn = $('#conn'); conn.textContent = 'нет связи с лифтом, пробую ещё'; conn.className = 'badge bad';
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
     setupOta();
     api.syncTime().catch(() => {});
     setInterval(() => api.syncTime().catch(() => {}), 5 * 60 * 1000);

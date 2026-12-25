@@ -60,7 +60,8 @@
       return go(cand.slice().sort(byAge)[0].f);
     }
 
-    let dir = s.moving ? s.dir : 0;
+    // «В обе стороны»: направление помним и на остановке, иначе лифт развернётся, не забрав тех, кто впереди.
+    let dir = s.moving || s.mode === 'both' ? s.dir : 0;
     if (!dir) dir = sign(cand.slice().sort(byAge)[0].f) || -1;
 
     if (s.mode === 'both') {

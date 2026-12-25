@@ -20,6 +20,10 @@ static void startAp() {
   else WiFi.softAP("LIFT-Setup");
 }
 
+// Прошивка по воздуху закрыта паролем точки LIFT-Setup, если он задан (имя пользователя: lift).
+static bool g_otaAllowed = false, g_otaOk = false;
+static bool otaAuth() { return g_apPass.length() < 8 || server.authenticate("lift", g_apPass.c_str()); }
+
 // ---------- Мини-разбор плоского JSON (достаточно для нашей панели) ----------
 static bool jFind(const String& b, const char* key, int& vs) {
   String k = String("\"") + key + "\"";
@@ -53,6 +57,16 @@ static bool jStr(const String& b, const char* key, char* out, size_t cap) {
   }
   out[n] = 0;
   return true;
+}
+
+// Строка для JSON: имя Wi-Fi или файла может содержать кавычки и служебные символы.
+static String jEsc(const char* p) {
+  String s;
+  for (; *p; p++) {
+    if (*p == '"' || *p == '\\') s += '\\';
+    if ((uint8_t)*p < 0x20) s += ' '; else s += *p;
+  }
+  return s;
 }
 
 static String f1(float x) { return String(x, 1); }
@@ -93,7 +107,7 @@ static String stateJson() {
   s += "],\"ioTest\":"; s += lift.ioTestOn() ? "true" : "false";
   s += ",\"clock\":"; s += clockMinutes();
   s += ",\"nightNow\":"; s += (c.night || nightScheduled()) ? "true" : "false";
-  s += ",\"fault\":\""; if (lift.state == ST_FAULT) s += lift.fault; s += "\"";
+  s += ",\"fault\":\""; if (lift.state == ST_FAULT) s += jEsc(lift.fault); s += "\"";
   s += ",\"parking\":"; s += lift.parking ? "true" : "false";
   s += ",\"counts\":"; s += (long)lift.counts();
   s += ",\"noEnc\":"; s += g_useEnc ? "false" : "true";
@@ -105,7 +119,7 @@ static String stateJson() {
   s += "]},\"mode\":\""; s += lift.modeName(); s += "\"";
   s += ",\"uptime\":"; s += (long)(millis() / 1000);
   s += ",\"ip\":\""; if (WiFi.status() == WL_CONNECTED) s += WiFi.localIP().toString(); s += "\"";
-  s += ",\"ssidNow\":\""; if (WiFi.status() == WL_CONNECTED) s += WiFi.SSID(); s += "\"";
+  s += ",\"ssidNow\":\""; if (WiFi.status() == WL_CONNECTED) s += jEsc(WiFi.SSID().c_str()); s += "\"";
   s += ",\"parkFloor\":"; s += c.parkEnabled ? (int)c.parkFloor - 1 : -1;
   s += "}";
   return s;
@@ -126,7 +140,7 @@ static String configJson() {
   s += ",\"parkIdle\":"; s += f1(c.parkIdle);
   s += ",\"longPress\":"; s += f1(c.longPress);
   s += ",\"priorityOn\":"; s += c.priorityOn ? "true" : "false";
-  s += ",\"prioMask\":\""; s += c.prioMask; s += "\"";
+  s += ",\"prioMask\":\""; s += jEsc(c.prioMask); s += "\"";
   s += ",\"brightness\":"; s += c.brightness;
   s += ",\"night\":"; s += c.night ? "true" : "false";
   s += ",\"nightAuto\":"; s += g_nightAuto ? "true" : "false";
@@ -150,8 +164,8 @@ static String configJson() {
   s += ",\"invHall\":"; s += c.invHall ? "true" : "false";
   s += ",\"kp\":"; s += String(c.kp, 2);
   s += ",\"ki\":"; s += String(c.ki, 2);
-  s += ",\"hostname\":\""; s += c.hostname; s += "\"";
-  s += ",\"ssid\":\""; s += c.ssid; s += "\"";
+  s += ",\"hostname\":\""; s += jEsc(c.hostname); s += "\"";
+  s += ",\"ssid\":\""; s += jEsc(c.ssid); s += "\"";
   s += ",\"pass\":\"\"";
   s += ",\"apSecured\":"; s += g_apPass.length() >= 8 ? "true" : "false";
   s += "}";
@@ -219,6 +233,8 @@ static void applyConfigBody(const String& b) {
     if (n >= 8 && n <= 63) {
       g_apPass = String(tmp);
       apPassSave(g_apPass);
+      ArduinoOTA.setPassword(g_apPass.c_str());
+      MDNS.enableArduino(3232, true);   // чтобы Arduino IDE спрашивала пароль
       g_apRestartAt = millis() + 800;
       liftLog("Пароль точки LIFT-Setup изменён");
     }
@@ -231,8 +247,7 @@ static String logJson() {
   for (int i = 0; i < g_logCount; i++) {
     int k = (g_logHead - 1 - i + 40) % 40;  // свежие первыми
     if (i) s += ",";
-    s += "{\"t\":"; s += (long)g_log[k].t; s += ",\"text\":\"";
-    for (const char* p = g_log[k].text; *p; p++) { if (*p == '"' || *p == '\\') s += '\\'; s += *p; }
+    s += "{\"t\":"; s += (long)g_log[k].t; s += ",\"text\":\""; s += jEsc(g_log[k].text);
     s += "\"}";
   }
   xSemaphoreGive(g_logMux);
@@ -264,6 +279,7 @@ static void netBegin() {
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   if (MDNS.begin(s.hostname)) MDNS.addService("http", "tcp", 80);
   ArduinoOTA.setHostname(s.hostname);
+  if (g_apPass.length() >= 8) ArduinoOTA.setPassword(g_apPass.c_str());
   ArduinoOTA.onStart([]() { lift.post(CMD_STOP); });
   ArduinoOTA.begin();
 }
@@ -313,19 +329,31 @@ static void webBegin() {
     server.send(200, "application/json", "{\"ok\":true}");
   });
   server.on("/update", HTTP_POST, []() {
-    bool ok = !Update.hasError();
+    if (!otaAuth()) { server.send(403, "text/plain", "password"); return; }
+    bool ok = g_otaOk;
+    g_otaOk = false;
     server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FAIL");
     if (ok) { delay(500); ESP.restart(); }
   }, []() {
     HTTPUpload& up = server.upload();
     if (up.status == UPLOAD_FILE_START) {
+      g_otaOk = false;
+      g_otaAllowed = otaAuth();
+      if (!g_otaAllowed) { liftLog("Обновление прошивки отклонено: неверный пароль"); return; }
+      if (Update.isRunning()) Update.abort();   // остаток прошлой незаконченной загрузки
       lift.post(CMD_STOP);
       liftLog("Обновление прошивки: %s", up.filename.c_str());
-      Update.begin(UPDATE_SIZE_UNKNOWN);
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) liftLog("Обновление не началось: %s", Update.errorString());
+    } else if (!g_otaAllowed) {
+      return;
     } else if (up.status == UPLOAD_FILE_WRITE) {
       Update.write(up.buf, up.currentSize);
     } else if (up.status == UPLOAD_FILE_END) {
-      Update.end(true);
+      g_otaOk = Update.end(true);
+      if (!g_otaOk) liftLog("Обновление не удалось: %s", Update.errorString());
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+      Update.abort();
+      liftLog("Обновление прервано, старая прошивка на месте");
     }
   });
   server.onNotFound([]() {

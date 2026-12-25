@@ -141,7 +141,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
     <h2>Мастер калибровки</h2>
     <ol>
       <li>Поставьте кабину между этажами или внизу и нажмите «Найти 1-й этаж».</li>
-      <li>Нажмите «Калибровать»: лифт сам поднимется до верха и запомнит, где стоит каждый датчик.</li>
+      <li>Нажмите «Калибровать»: лифт сам доедет до 1-го этажа, поднимется до верха и запомнит, где стоит каждый датчик.</li>
       <li>Если какой-то датчик не загорелся, проверьте магнит и провод этого этажа.</li>
     </ol>
     <div class="row">
@@ -168,7 +168,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
   <div class="card" id="otacard">
     <h2>Обновление прошивки по воздуху</h2>
     <p class="why" id="otahint">Выберите файл .bin, собранный в Arduino IDE (Скетч → Экспорт скомпилированного бинарного файла).</p>
-    <form id="otaform"><div class="row"><input type="file" id="otafile" accept=".bin"><button class="btn primary" type="submit">Обновить</button></div></form>
+    <form id="otaform"><div id="otapassrow" class="field hidden"><label for="otapass">Пароль точки LIFT-Setup<small>Без него прошивку не заменить</small></label><input type="password" id="otapass" autocomplete="off"></div><div class="row"><input type="file" id="otafile" accept=".bin"><button class="btn primary" type="submit">Обновить</button></div></form>
     <div class="progress"><div id="ota-prog"></div></div>
   </div>
   <div class="card">
@@ -251,7 +251,8 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       return go(cand.slice().sort(byAge)[0].f);
     }
 
-    let dir = s.moving ? s.dir : 0;
+    // «В обе стороны»: направление помним и на остановке, иначе лифт развернётся, не забрав тех, кто впереди.
+    let dir = s.moving || s.mode === 'both' ? s.dir : 0;
     if (!dir) dir = sign(cand.slice().sort(byAge)[0].f) || -1;
 
     if (s.mode === 'both') {
@@ -325,6 +326,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       this.cal = { done: false, centers: [], progress: 0, phase: '' };
       this.logs = [];
       this.btnHeld = [];
+      this.calWanted = false;
       this.ioTest = 0; this.blinkT = 0; this.blinkFloor = -1; this.chase = -1; this.chaseT = 0;
       this.noEdge = 0;
       this.t0 = performance.now();
@@ -364,16 +366,19 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       this.cfg.floors = Math.max(2, Math.min(25, this.cfg.floors | 0));
       this.cfg.parkFloor = Math.max(1, Math.min(this.cfg.floors, this.cfg.parkFloor | 0));
       this.calls = this.calls.filter((c) => c.f < this.cfg.floors);
-      if (this.cfg.floors !== old && this.target >= this.cfg.floors) this.target = -1;
+      // Кабина ехала выше нового верха: едет на новый верхний этаж (как в прошивке).
+      if (this.cfg.floors !== old && this.target >= this.cfg.floors) this.target = this.state === 'moving' ? this.cfg.floors - 1 : -1;
     }
 
     command(name, arg) {
       switch (name) {
-        case 'home': this.fault = ''; this.state = 'homing'; this.calls = []; this.target = -1; this.say('Ищу первый этаж.'); break;
-        case 'stop': this.vel = 0; this.state = 'fault'; this.fault = 'Нажат аварийный стоп'; this.say('Аварийный стоп'); break;
+        case 'home': this.calWanted = false; this.fault = ''; this.state = 'homing'; this.calls = []; this.target = -1; this.say('Ищу первый этаж.'); break;
+        case 'stop': this.calWanted = false; this.vel = 0; this.state = 'fault'; this.fault = 'Нажат аварийный стоп'; this.say('Аварийный стоп'); break;
         case 'clear': if (this.state === 'fault') { this.fault = ''; this.state = 'homing'; this.say('Ошибка сброшена, ищу первый этаж.'); } break;
         case 'calibrate':
-          if (this.state === 'idle') { this.state = 'calibrating'; this.cal = { done: false, centers: [], progress: 0, phase: 'up' }; this.say('Калибровка: еду вверх.'); }
+          if (this.state !== 'idle' && this.state !== 'dwell') break;
+          this.calWanted = true;   // калибровка идёт снизу вверх, сначала нужен 1-й этаж
+          if (this.cur !== 0) this.say('Калибровка: сначала еду на 1 этаж.');
           break;
         case 'ledtest':
           if (arg >= 0 && arg < this.cfg.floors) { this.blinkFloor = arg; this.blinkT = 4; this.chase = -1; }
@@ -457,6 +462,12 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
 
     think() {
       const c = this.cfg, pitch = c.pitch;
+      if (this.calWanted) {
+        if (this.cur !== 0) { this.target = 0; this.dir = -1; this.state = 'moving'; return; }
+        this.calWanted = false; this.state = 'calibrating';
+        this.cal = { done: false, centers: [], progress: 0, phase: 'up' }; this.say('Калибровка: еду вверх.');
+        return;
+      }
       const r = D.plan({ mode: c.mode, calls: this.calls, pos: this.pos / pitch, dir: this.dir, moving: false, brake: 0, target: -1, priorityOn: c.priorityOn });
       if (r.target >= 0) {
         this.idleFor = 0; this.parking = false;
@@ -816,7 +827,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       { k: 'faultHall', l: 'Сломать датчик на этаже (0 = не ломать)', h: 'Для урока: что делает лифт, если датчик не отвечает', t: 'num', min: 0, max: 25, step: 1, map: (v) => v + 1, unmap: (v) => v - 1 },
     ]],
     ['Железо (для взрослых)', [
-      { k: 'pitch', l: 'Расстояние между этажами', t: 'num', min: 50, max: 150, step: 0.5, u: 'мм' },
+      { k: 'pitch', l: 'Расстояние между этажами', h: 'После изменения нужна новая калибровка', t: 'num', min: 50, max: 150, step: 0.5, u: 'мм' },
       { k: 'hallZone', l: 'Ширина зоны датчика', t: 'num', min: 4, max: 40, step: 1, u: 'мм' },
       { k: 'cpm', l: 'Импульсов энкодера на 1 мм', h: 'Измеряется калибровкой', t: 'num', min: 0.5, max: 50, step: 0.01 },
       { k: 'useEnc', l: 'Энкодер подключён', h: 'Выключите, пока мотор без энкодера: положение считается по времени, остановка по датчикам этажей', t: 'chk', simHide: true },
@@ -844,7 +855,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       const p = pending; pending = {};
       await api.setConfig(p);
       toast('Сохранено');
-      if ('floors' in p || 'prioMask' in p) { await refreshCfg(); buildSettings(); }
+      if ('floors' in p || 'parkFloor' in p || 'prioMask' in p) { await refreshCfg(); buildSettings(); }
       else await refreshCfg();
     }, 400);
   }
@@ -976,14 +987,21 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
   async function renderLog() {
     if ($('#tab-service').classList.contains('hidden')) return;
     const rows = await api.log();
-    $('#logbox').innerHTML = rows.map((r) => `<div>[${r.t} с] ${r.text}</div>`).join('');
+    $('#logbox').replaceChildren(...rows.map((r) => {
+      const d = document.createElement('div');
+      d.textContent = `[${r.t} с] ${r.text}`;
+      return d;
+    }));
   }
+  // Прошивка закрыта тем же паролем, что и точка LIFT-Setup (если он задан).
+  function renderOtaPass() { $('#otapassrow').classList.toggle('hidden', !cfg.apSecured); }
   function setupOta() {
     if (api.sim) {
       $('#otahint').textContent = 'Обновление работает, когда панель открыта с самого лифта. Сейчас показан симулятор.';
       $('#otaform').querySelectorAll('input,button').forEach((e) => (e.disabled = true));
       return;
     }
+    renderOtaPass();
     $('#otaform').onsubmit = (e) => {
       e.preventDefault();
       const file = $('#otafile').files[0];
@@ -991,7 +1009,12 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
       const x = new XMLHttpRequest();
       x.open('POST', '/update');
       x.upload.onprogress = (ev) => { if (ev.lengthComputable) $('#ota-prog').style.width = (ev.loaded / ev.total * 100) + '%'; };
-      x.onload = () => toast(x.status === 200 ? 'Готово, лифт перезагружается' : 'Ошибка обновления');
+      x.onload = () => toast(x.status === 200 ? 'Готово, лифт перезагружается' : x.status === 403 ? 'Неверный пароль точки LIFT-Setup' : 'Ошибка обновления, подробности в журнале');
+      x.onerror = () => toast('Связь прервалась, обновление не загружено');
+      if (cfg.apSecured) {
+        const raw = new TextEncoder().encode('lift:' + $('#otapass').value);
+        x.setRequestHeader('Authorization', 'Basic ' + btoa(String.fromCharCode(...raw)));
+      }
       const fd = new FormData(); fd.append('firmware', file, file.name);
       x.send(fd);
     };
@@ -1010,7 +1033,7 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
         document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
         ['play', 'settings', 'calib', 'service'].forEach((n) => $('#tab-' + n).classList.toggle('hidden', n !== b.dataset.tab));
         if (b.dataset.tab === 'settings') refreshCfg().then(buildSettings);
-        if (b.dataset.tab === 'service') renderLog();
+        if (b.dataset.tab === 'service') { renderLog(); refreshCfg().then(renderOtaPass).catch(() => {}); }
       };
     });
     $('#btn-clear').onclick = () => api.cmd('clear');
@@ -1052,7 +1075,13 @@ td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: lef
   (async function init() {
     setupTabs();
     await connect();
-    await refreshCfg();
+    // Настройки могли не прийти (плохая связь): пробуем, пока не получится, иначе панель останется пустой.
+    for (;;) {
+      try { await refreshCfg(); break; } catch (e) {
+        const conn = $('#conn'); conn.textContent = 'нет связи с лифтом, пробую ещё'; conn.className = 'badge bad';
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
     setupOta();
     api.syncTime().catch(() => {});
     setInterval(() => api.syncTime().catch(() => {}), 5 * 60 * 1000);

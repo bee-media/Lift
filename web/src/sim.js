@@ -35,6 +35,7 @@
       this.cal = { done: false, centers: [], progress: 0, phase: '' };
       this.logs = [];
       this.btnHeld = [];
+      this.calWanted = false;
       this.ioTest = 0; this.blinkT = 0; this.blinkFloor = -1; this.chase = -1; this.chaseT = 0;
       this.noEdge = 0;
       this.t0 = performance.now();
@@ -74,16 +75,19 @@
       this.cfg.floors = Math.max(2, Math.min(25, this.cfg.floors | 0));
       this.cfg.parkFloor = Math.max(1, Math.min(this.cfg.floors, this.cfg.parkFloor | 0));
       this.calls = this.calls.filter((c) => c.f < this.cfg.floors);
-      if (this.cfg.floors !== old && this.target >= this.cfg.floors) this.target = -1;
+      // Кабина ехала выше нового верха: едет на новый верхний этаж (как в прошивке).
+      if (this.cfg.floors !== old && this.target >= this.cfg.floors) this.target = this.state === 'moving' ? this.cfg.floors - 1 : -1;
     }
 
     command(name, arg) {
       switch (name) {
-        case 'home': this.fault = ''; this.state = 'homing'; this.calls = []; this.target = -1; this.say('Ищу первый этаж.'); break;
-        case 'stop': this.vel = 0; this.state = 'fault'; this.fault = 'Нажат аварийный стоп'; this.say('Аварийный стоп'); break;
+        case 'home': this.calWanted = false; this.fault = ''; this.state = 'homing'; this.calls = []; this.target = -1; this.say('Ищу первый этаж.'); break;
+        case 'stop': this.calWanted = false; this.vel = 0; this.state = 'fault'; this.fault = 'Нажат аварийный стоп'; this.say('Аварийный стоп'); break;
         case 'clear': if (this.state === 'fault') { this.fault = ''; this.state = 'homing'; this.say('Ошибка сброшена, ищу первый этаж.'); } break;
         case 'calibrate':
-          if (this.state === 'idle') { this.state = 'calibrating'; this.cal = { done: false, centers: [], progress: 0, phase: 'up' }; this.say('Калибровка: еду вверх.'); }
+          if (this.state !== 'idle' && this.state !== 'dwell') break;
+          this.calWanted = true;   // калибровка идёт снизу вверх, сначала нужен 1-й этаж
+          if (this.cur !== 0) this.say('Калибровка: сначала еду на 1 этаж.');
           break;
         case 'ledtest':
           if (arg >= 0 && arg < this.cfg.floors) { this.blinkFloor = arg; this.blinkT = 4; this.chase = -1; }
@@ -167,6 +171,12 @@
 
     think() {
       const c = this.cfg, pitch = c.pitch;
+      if (this.calWanted) {
+        if (this.cur !== 0) { this.target = 0; this.dir = -1; this.state = 'moving'; return; }
+        this.calWanted = false; this.state = 'calibrating';
+        this.cal = { done: false, centers: [], progress: 0, phase: 'up' }; this.say('Калибровка: еду вверх.');
+        return;
+      }
       const r = D.plan({ mode: c.mode, calls: this.calls, pos: this.pos / pitch, dir: this.dir, moving: false, brake: 0, target: -1, priorityOn: c.priorityOn });
       if (r.target >= 0) {
         this.idleFor = 0; this.parking = false;
