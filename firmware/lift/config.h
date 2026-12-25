@@ -5,7 +5,7 @@
 #include <time.h>
 #include <sys/time.h>
 
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 #define MAX_FLOORS 25
 
 // ---------- Пины ESP32-S3 (GPIO26..37 не используем: флеш/PSRAM; GPIO0,3,45,46: strapping) ----------
